@@ -4,7 +4,8 @@ import asyncio
 import json
 from collections.abc import Iterator
 from contextlib import AsyncExitStack, contextmanager
-from typing import Any, Callable, Optional
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 from uuid import UUID, uuid4
 
 import requests
@@ -44,7 +45,47 @@ from ...messages import (
     MessageProcessorMixin,
 )
 
+if TYPE_CHECKING:
+    from autogen.events.agent_events import InputRequestEvent
+    from autogen.events.base_event import BaseEvent
+
 logger = get_logger(__name__)
+
+# AG2 events forwarded by `ui.process(response)` carry no `workflow_uuid`, so the
+# workflow running in the current worker thread is tracked here instead.
+_current_workflow_uuid: ContextVar[Optional[str]] = ContextVar(
+    "_current_workflow_uuid", default=None
+)
+
+
+def _expects_response(message: Union[IOMessage, "BaseEvent"]) -> bool:
+    return isinstance(message, AskingMessage) or (
+        getattr(message, "type", None) == "input_request"
+    )
+
+
+def _message_to_json(message: Union[IOMessage, "BaseEvent"]) -> str:
+    if isinstance(message, IOMessage):
+        return json.dumps(message.model_dump())
+    # AG2 events are pydantic models holding UUIDs and, for input requests,
+    # a `respond` callback that cannot be serialized
+    retval: str = message.model_dump_json(exclude={"content": {"respond"}})
+    return retval
+
+
+def _message_from_json(message_json: str) -> Union[IOMessage, "BaseEvent"]:
+    message_dict = json.loads(message_json)
+    try:
+        return IOMessage.create(**message_dict)
+    except (KeyError, TypeError):
+        from ...runtimes.ag2.ag2 import create_ag2_event
+
+        event = create_ag2_event(**message_dict)
+        if event.type == "input_request":
+            # the original `respond` callback lives on the server, the answer is
+            # sent back over the websocket instead
+            event.content.respond = lambda response: None
+        return event
 
 
 class InititateChatModel(BaseModel):
@@ -164,13 +205,20 @@ class FastAPIAdapter(MessageProcessorMixin, CreateWorkflowUIMixin):
             workflow_uuid = init_msg.workflow_uuid.hex
             self.websockets[workflow_uuid] = websocket
 
+            def run_workflow() -> str:
+                token = _current_workflow_uuid.set(workflow_uuid)
+                try:
+                    return self.provider.run(
+                        name=init_msg.name,
+                        ui=self.create_workflow_ui(workflow_uuid),
+                        user_id=user_id if user_id else "None",
+                        **init_msg.params,
+                    )
+                finally:
+                    _current_workflow_uuid.reset(token)
+
             try:
-                await asyncify(self.provider.run)(
-                    name=init_msg.name,
-                    ui=self.create_workflow_ui(workflow_uuid),
-                    user_id=user_id if user_id else "None",
-                    **init_msg.params,
-                )
+                await asyncify(run_workflow)()
             except Exception as e:
                 logger.error(f"Error in websocket_endpoint: {e}", stack_info=True)
             finally:
@@ -205,9 +253,8 @@ class FastAPIAdapter(MessageProcessorMixin, CreateWorkflowUIMixin):
 
     def visit_default(self, message: IOMessage) -> Optional[str]:
         async def a_visit_default(
-            self: FastAPIAdapter, message: IOMessage
+            self: FastAPIAdapter, message: IOMessage, workflow_uuid: Optional[str]
         ) -> Optional[str]:
-            workflow_uuid = message.workflow_uuid
             if workflow_uuid not in self.websockets:
                 logger.error(
                     f"Workflow {workflow_uuid} not found in websockets: {self.websockets}"
@@ -216,14 +263,26 @@ class FastAPIAdapter(MessageProcessorMixin, CreateWorkflowUIMixin):
                     f"Workflow {workflow_uuid} not found in websockets: {self.websockets}"
                 )
             websocket = self.websockets[workflow_uuid]  # type: ignore[index]
-            await websocket.send_text(json.dumps(message.model_dump()))
+            await websocket.send_text(_message_to_json(message))
 
-            if isinstance(message, AskingMessage):
+            if _expects_response(message):
                 response = await websocket.receive_text()
                 return response
             return None
 
-        return syncify(a_visit_default)(self, message)
+        # resolved here, in the workflow's thread, before switching to the event loop
+        workflow_uuid = (
+            message.workflow_uuid
+            if isinstance(message, IOMessage)
+            else _current_workflow_uuid.get()
+        )
+        return syncify(a_visit_default)(self, message, workflow_uuid)
+
+    def visit_input_request(self, message: "InputRequestEvent") -> Optional[str]:
+        response = self.visit_default(message)  # type: ignore[arg-type]
+        if response is not None and message.content.respond is not None:  # type: ignore[attr-defined]
+            message.content.respond(response)  # type: ignore[attr-defined]
+        return response
 
     def create_subconversation(self) -> UIBase:
         return self
@@ -336,12 +395,12 @@ class FastAPIProvider(ProviderProtocol):
 
                 logger.info(f"Received message: {response}")
 
-                msg = IOMessage.create(**json.loads(response))
+                msg = _message_from_json(response)
 
-                retval = await asyncify(ui.process_message)(msg)
+                retval = await asyncify(ui.process_message)(msg)  # type: ignore[arg-type]
                 logger.info(f"Message {msg}: processed with response {retval}")
 
-                if isinstance(msg, AskingMessage):
+                if _expects_response(msg):
                     if retval is None:
                         logger.warning(
                             f"Message {msg}: response is None. Skipping response to websocket"
